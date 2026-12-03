@@ -202,7 +202,7 @@ async function* runTurn({ outpost, socket, body, sessions, options, signal }) {
         const delta = convo.slice(a + 1)
         if (delta.length && delta.every((m) => ['user', 'tool', 'function'].includes(canonRole(m.role)))) {
           sessions.take(hit.key)
-          fuzzy = { entry: hit.entry, delta }
+          fuzzy = { key: hit.key, entry: hit.entry, delta }
         }
       }
     }
@@ -225,7 +225,7 @@ async function* runTurn({ outpost, socket, body, sessions, options, signal }) {
         const delta = convo.slice(a + 1)
         if (delta.length && delta.every((m) => ['user', 'tool', 'function'].includes(canonRole(m.role)))) {
           const entry = sessions.take(sk)
-          if (entry) sessHit = { entry, delta }
+          if (entry) sessHit = { key: sk, entry, delta }
         }
       }
     }
@@ -440,48 +440,68 @@ async function* runTurn({ outpost, socket, body, sessions, options, signal }) {
   }
 
   const produced = () => state.text.length > 0 || state.calls.length > 0 || state.reasoning.length > 0
+  const claimedKey = reuse?.key || null
+  let sentUpstream = false
+  let committed = false
   try {
-    for await (const o of consume(socket.turn(threadId, payload, { signal }))) yield o
-  } catch (e) {
-    if (!(reuse && sessions) || produced() || e?.kind === 'auth' || signal?.aborted) throw e
-    // Cached thread may be gone server-side: retry once on a fresh thread with
-    // the full transcript (same policy as gateway-comate). Uploaded files live
-    // in the dead thread's workspace, so they are delivered again for `fresh`.
-    const fresh = crypto.randomUUID()
-    const up2 = await uploadAll(fresh)
-    const retryAttachments = images.attachments.concat(up2.entries)
-    const full = renderTranscript(convo, '', { maxBytes: turnBudget, stats }) + imageNoteFor(up2.failed)
-    const fullPreamble = tools.length ? fitPreamble() : ''
-    const fullText = fullPreamble ? `${fullPreamble}\n\n${full}` : full
-    const capped = byteLen(fullText) > frameCap ? capText(fullText, frameCap) : fullText
-    state.text = ''
-    state.reasoning = ''
-    state.usage = null
-    state.calls = []
-    fedText = false
-    sawOutput = false
-    threadId = fresh
-    reused = false
-    yield { type: 'meta', threadId: fresh, reused: false, mode }
-    payload.text = capped.trim() || '(empty)'
-    payload.message_id = crypto.randomUUID()
-    if (retryAttachments.length) payload.attachments = retryAttachments
-    else delete payload.attachments
-    for await (const o of consume(socket.turn(fresh, payload, { signal }))) yield o
-  }
+    try {
+      sentUpstream = true
+      for await (const o of consume(socket.turn(threadId, payload, { signal }))) yield o
+    } catch (e) {
+      if (!(reuse && sessions) || produced() || e?.kind === 'auth' || e?.kind === 'abort' || signal?.aborted) throw e
+      // Cached thread may be gone server-side: retry once on a fresh thread with
+      // the full transcript (same policy as gateway-comate). Uploaded files live
+      // in the dead thread's workspace, so they are delivered again for `fresh`.
+      const fresh = crypto.randomUUID()
+      const up2 = await uploadAll(fresh)
+      const retryAttachments = images.attachments.concat(up2.entries)
+      const full = renderTranscript(convo, '', { maxBytes: turnBudget, stats }) + imageNoteFor(up2.failed)
+      const fullPreamble = tools.length ? fitPreamble() : ''
+      let retryCustom = customPrompt || ''
+      if (fullPreamble) retryCustom = retryCustom ? `${retryCustom}\n\n${fullPreamble}` : fullPreamble
+      const retryCap = Math.max(8 * 1024, frameCap - byteLen(retryCustom))
+      const capped = byteLen(full) > retryCap ? capText(full, retryCap) : full
+      state.text = ''
+      state.reasoning = ''
+      state.usage = null
+      state.calls = []
+      fedText = false
+      sawOutput = false
+      threadId = fresh
+      reused = false
+      yield { type: 'meta', threadId: fresh, reused: false, mode }
+      payload.text = capped.trim() || '(empty)'
+      if (retryCustom) payload.custom_prompt = retryCustom
+      payload.message_id = crypto.randomUUID()
+      if (retryAttachments.length) payload.attachments = retryAttachments
+      else delete payload.attachments
+      for await (const o of consume(socket.turn(fresh, payload, { signal }))) yield o
+    }
 
-  // Remember where this conversation stands for the next request.
-  if (sessions && (state.text || state.calls.length)) {
-    const reply = replyMessage(state.text, state.calls)
-    const key = extendHash(hashes[convo.length], reply)
-    sessions.set(key, {
-      threadId,
-      replyKey: replyAnchor(scope, reply),
-      tailKey: tailAnchor(scope, convo.slice(-3)),
-    })
-    // Session-keyed entry self-perpetuates: rewritten every turn so the
-    // fallback survives however much the client rewrites its history.
-    if (sessionKey) sessions.set(`sess:${scope}:${sessionKey}`, { threadId })
+    // Remember where this conversation stands for the next request.
+    if (sessions && (state.text || state.calls.length)) {
+      const reply = replyMessage(state.text, state.calls)
+      const key = extendHash(hashes[convo.length], reply)
+      sessions.set(key, {
+        threadId,
+        replyKey: replyAnchor(scope, reply),
+        tailKey: tailAnchor(scope, convo.slice(-3)),
+      })
+      // Session-keyed entry self-perpetuates: rewritten every turn so the
+      // fallback survives however much the client rewrites its history.
+      if (sessionKey) sessions.set(`sess:${scope}:${sessionKey}`, { threadId })
+      committed = true
+    }
+  } finally {
+    // Only restore a claimed thread if user_message was never sent upstream.
+    // Once sent and aborted (499 / client cancel), AWS Quick keeps streaming
+    // the aborted turn on that threadId — reusing it would leak stale frames
+    // into the next turn. Account-level affinity keeps the next turn on the
+    // same account with a clean fresh thread + full transcript instead.
+    if (!committed && !sentUpstream && sessions && reused && claimedKey && reuse?.entry) {
+      sessions.set(claimedKey, reuse.entry)
+      if (sessionKey) sessions.set(`sess:${scope}:${sessionKey}`, { threadId: reuse.entry.threadId })
+    }
   }
   yield { type: 'done', threadId, text: state.text, reasoning: state.reasoning, usage: state.usage }
 }

@@ -291,11 +291,14 @@ export class QuickSocket {
       push: (evt) => { q.push(evt); const n = notify; notify = null; n?.() },
       fail: (err) => { failed = err; const n = notify; notify = null; n?.() },
     }
+    const onAbort = () => { const n = notify; notify = null; n?.() }
+    signal?.addEventListener('abort', onAbort, { once: true })
     this.waiters.set(threadId, waiter)
     try {
       this.send({ type: 'user_message', payload: { thread_id: threadId, ...payload } })
       for (;;) {
         while (q.length) {
+          if (signal?.aborted) throw new QuickWsError('aborted', { kind: 'abort' })
           const evt = q.shift()
           onEvent?.(evt)
           yield evt
@@ -320,6 +323,7 @@ export class QuickSocket {
         await new Promise((r) => { notify = r })
       }
     } finally {
+      signal?.removeEventListener('abort', onAbort)
       if (this.waiters.get(threadId) === waiter) this.waiters.delete(threadId)
     }
   }

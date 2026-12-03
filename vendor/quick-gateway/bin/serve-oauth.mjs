@@ -11,10 +11,14 @@
 import { createServer } from 'node:http'
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync } from 'node:fs'
 import { HttpsProxyAgent } from 'https-proxy-agent'
-import { randomUUID, randomBytes } from 'node:crypto'
+import { randomUUID, randomBytes, createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { handleChatCompletions, handleModels, dropSocket } from '../lib/handler.mjs'
-import { createSessionStore } from '../lib/sessions.mjs'
+import {
+  createSessionStore, sessionScope, chainHashes, replyAnchor, tailAnchor, canonMessage,
+} from '../lib/sessions.mjs'
+import { modeFor, effortFor, textOf, canonRole } from '../lib/translate.mjs'
+import { normalizeTools } from '../lib/tools.mjs'
 import { quickUsage } from '../lib/usage.mjs'
 import {
   createSessionStore as createOAuthStore, startOAuthLogin, createDirectBackend,
@@ -63,11 +67,54 @@ reloadProxies()
 let proxyRR = 0
 
 const oauthStore = createOAuthStore({ dir: DIR })
-const sessions = createSessionStore()
+const sessionPools = new Map() // accountKey -> SessionStore
+const convoRoots = new Map()   // fingerprint -> { key, at } (24h LRU fallback affinity)
+const CONVO_ROOT_TTL = 24 * 60 * 60 * 1000
+const CONVO_ROOT_MAX = 500
+const shaHex = (s) => createHash('sha256').update(s).digest('hex')
+function sessionsFor(k) {
+  let s = sessionPools.get(k)
+  if (!s) { s = createSessionStore(); sessionPools.set(k, s) }
+  return s
+}
+function convoFingerprints(convo) {
+  const out = []
+  if (convo.length >= 2) {
+    out.push('pair:' + shaHex(`${canonMessage(convo[0])}\n${canonMessage(convo[1])}`))
+  }
+  if (convo.length >= 1) {
+    const first = textOf(convo[0]?.content).replace(/\s+/g, ' ').trim()
+    if (first.length >= 4) out.push('root:' + shaHex(first.slice(0, 2000)))
+  }
+  return out
+}
+function rememberConvoAccount(body, accountKey) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const convo = messages.filter((m) => m.role !== 'system' && m.role !== 'developer')
+  const now = Date.now()
+  for (const fp of convoFingerprints(convo)) {
+    convoRoots.delete(fp)
+    convoRoots.set(fp, { key: accountKey, at: now })
+  }
+  while (convoRoots.size > CONVO_ROOT_MAX) convoRoots.delete(convoRoots.keys().next().value)
+}
+function lookupConvoAccount(convo) {
+  if (convo.length < 2) return null
+  const now = Date.now()
+  const valid = new Set(accountKeys())
+  for (const fp of convoFingerprints(convo)) {
+    const rec = convoRoots.get(fp)
+    if (!rec) continue
+    if (now - rec.at > CONVO_ROOT_TTL || !valid.has(rec.key)) { convoRoots.delete(fp); continue }
+    const h = healthOf(rec.key)
+    if (!h.dead && !(h.nextTry && h.nextTry > now)) return rec.key
+  }
+  return null
+}
 const INCOGNITO = process.env.INCOGNITO === 'true'   // 无痕：不写 AWS 云端历史
 // 绑定到自建 Agent（把工具授权写进 Agent 自身指令），留空则用系统 Agent
 const AGENT_ID = (process.env.AGENT_ID || (() => {
-  try { return JSON.parse(readFileSync(join(DATA_DIR, 'agents.json'), 'utf8')).agentId || '' } catch { return '' }
+  try { return JSON.parse(readFileSync(join(DATA, 'agents.json'), 'utf8')).agentId || '' } catch { return '' }
 })()).trim()
 let loginState = { running: false, url: null, startedAt: 0, error: null }
 let flowRef = null
@@ -127,9 +174,14 @@ function backendFor(k) {
 
 function dropBackend(k) {
   const be = backendPool.get(k)
-  if (!be) return
-  try { dropSocket(be) } catch {}
-  backendPool.delete(k)
+  if (be) {
+    try { dropSocket(be) } catch {}
+    backendPool.delete(k)
+  }
+  sessionPools.delete(k)
+  for (const [fp, rec] of convoRoots) {
+    if (rec.key === k) convoRoots.delete(fp)
+  }
 }
 async function quotaOf(k) {
   const c = quotaCache.get(k)
@@ -194,11 +246,64 @@ async function startLogin() {
   return loginState
 }
 
-async function chatWithPool(body, effortHeader, signal) {
+function peekSessionAccount(body, effortHeader, sessionKey) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const convo = messages.filter((m) => m.role !== 'system' && m.role !== 'developer')
+  if (convo.length < 2) return null
+  const systemText = messages
+    .filter((m) => m.role === 'system' || m.role === 'developer')
+    .map((m) => textOf(m.content))
+    .join('\n\n')
+  const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'smart'
+  const mode = modeFor(model)
+  const effort = effortFor(effortHeader, body)
+  const tcNone = body.tool_choice === 'none' || (typeof body.tool_choice === 'object' && body.tool_choice?.type === 'none')
+  const toolNames = tcNone ? [] : normalizeTools(body.tools).map((t) => t.name)
+  let lastAsst = -1
+  for (let i = convo.length - 1; i >= 0; i--) {
+    if (canonRole(convo[i]?.role) === 'assistant') { lastAsst = i; break }
+  }
+  if (lastAsst < 0) return null
+  const tailDelta = convo.slice(lastAsst + 1)
+  const validTail = tailDelta.length > 0 && tailDelta.every((m) => ['user', 'tool', 'function'].includes(canonRole(m.role)))
+  const sk = typeof sessionKey === 'string' ? sessionKey.slice(0, 128) : ''
+  const now = Date.now()
+  for (const k of accountKeys()) {
+    const h = healthOf(k)
+    if (h.dead || (h.nextTry && h.nextTry > now)) continue
+    const store = sessionPools.get(k)
+    if (!store || !store.size) continue
+    const scope = sessionScope(k, `${mode}|${effort ?? ''}`, systemText, toolNames)
+    const hashes = chainHashes(scope, convo)
+    for (let i = convo.length - 1; i >= 1; i--) {
+      if (canonRole(convo[i - 1]?.role) !== 'assistant') continue
+      if (!store.has(hashes[i])) continue
+      const delta = convo.slice(i)
+      if (delta.length && delta.every((m) => ['user', 'tool', 'function'].includes(canonRole(m.role)))) return k
+      break
+    }
+    if (validTail && lastAsst >= 3) {
+      const rk = replyAnchor(scope, convo[lastAsst])
+      const tk = tailAnchor(scope, convo.slice(lastAsst - 3, lastAsst))
+      if (store.findEntry((e) => e.replyKey === rk && e.tailKey === tk)) return k
+    }
+    if (validTail && sk && store.has(`sess:${scope}:${sk}`)) return k
+  }
+  return lookupConvoAccount(convo)
+}
+
+async function chatWithPool(body, effortHeader, signal, sessionKey = '') {
   const tried = []
   let busyAttempts = 0
+  let stickyKey = peekSessionAccount(body, effortHeader, sessionKey)
   for (let attempt = 0; attempt < MAX_FAILOVER; attempt++) {
-    const key = pickAccount()
+    let key = null
+    if (stickyKey) {
+      const h = healthOf(stickyKey)
+      if (!h.dead && !(h.nextTry && h.nextTry > Date.now())) key = stickyKey
+      stickyKey = null
+    }
+    if (!key) key = pickAccount()
     if (!key) {
       const all = accountKeys().map(k => {
         const h = healthOf(k); const a = oauthStore.get(k) || {}
@@ -221,8 +326,11 @@ async function chatWithPool(body, effortHeader, signal) {
     let out
     try {
       out = await handleChatCompletions({
-        body, outpostMgr: backendFor(key), sessions,
-        options: { log: console.log, incognito: INCOGNITO, chatAgentId: AGENT_ID || undefined }, effortHeader, signal,
+        body, outpostMgr: backendFor(key), sessions: sessionsFor(key),
+        options: {
+          log: console.log, incognito: INCOGNITO, chatAgentId: AGENT_ID || undefined,
+          identity: key, sessionKey: sessionKey || undefined,
+        }, effortHeader, signal,
       })
     } catch (e) {
       const h = healthOf(key)
@@ -244,6 +352,7 @@ async function chatWithPool(body, effortHeader, signal) {
       continue
     }
     h.fails = 0; h.dead = false; h.nextTry = 0
+    rememberConvoAccount(body, key)
     tried.push(key)
     return { response: out, account: acct.email || key.slice(-8), ms }
   }
@@ -388,22 +497,38 @@ const server = createServer(async (req, res) => {
       if (!body.model && beh.default_model) body.model = beh.default_model
       const ac = new AbortController()
       res.on('close', () => { if (!res.writableEnded) ac.abort() })
-      const { response: out, account, ms } = await chatWithPool(body, req.headers['x-gateway-effort'], ac.signal)
+      const { response: out, account, ms } = await chatWithPool(body, req.headers['x-gateway-effort'], ac.signal, req.headers['x-gateway-session'] || '')
       const headers = Object.fromEntries(out.headers || [])
       if (account) headers['x-quick-account'] = account
       res.writeHead(out.status, headers)
       if (!out.body) return res.end()
       const chunks = []
       for await (const c of out.body) { chunks.push(c); res.write(c) }
-      // 记账
+      // 记账（兼容非流式 JSON 与流式 SSE，扫描所有 data 行取最后的 usage）
       try {
-        const text = Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8')
-        const j = JSON.parse(text.replace(/^data: /gm, '').split('\n').filter(Boolean)[0] || '{}')
+        const text = Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8').trim()
+        let model = body.model || ''
+        let usage = null
+        if (text.startsWith('data:')) {
+          for (const line of text.split('\n')) {
+            const m = line.trim().match(/^data:\s*(.+)$/)
+            if (!m || m[1] === '[DONE]') continue
+            try {
+              const j = JSON.parse(m[1])
+              if (j.model) model = j.model
+              if (j.usage) usage = j.usage
+            } catch {}
+          }
+        } else if (text) {
+          const j = JSON.parse(text)
+          if (j.model) model = j.model
+          if (j.usage) usage = j.usage
+        }
         logCall({
           ts: Date.now(), account: account || '', status: out.status, ms,
-          model: j.model || body.model || '', prompt_tokens: j.usage?.prompt_tokens || 0,
-          completion_tokens: j.usage?.completion_tokens || 0, total_tokens: j.usage?.total_tokens || 0,
-          cost: j.usage?.cost || 0, resolved: j.usage?.resolved_model_id || '',
+          model, prompt_tokens: usage?.prompt_tokens || 0,
+          completion_tokens: usage?.completion_tokens || 0, total_tokens: usage?.total_tokens || 0,
+          cost: usage?.cost || 0, resolved: usage?.resolved_model_id || '',
         })
       } catch {}
       return res.end()
